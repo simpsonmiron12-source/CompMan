@@ -1,0 +1,187 @@
+# CompMan cloud build: macOS (Universal / Apple Silicon / Intel - VST3 + AU + app + .pkg), Windows (VST3 + app + Setup.exe), Linux (VST3).
+# Started by the CompMan Builder ("Send to cloud and build"), which uploads the code first and picks the Mac version(s).
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      mac_versions:
+        description: "Mac versions to make"
+        type: choice
+        default: all
+        options: [ all, universal, apple-silicon, intel ]
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    env:
+      MAC_SIGN: ${{ secrets.MACOS_CERT_P12 != '' }}
+      MAC_NOTARIZE: ${{ secrets.APPLE_ID != '' }}
+      WIN_SIGN: ${{ secrets.WIN_CERT_PFX != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15        # macos-14 was retired by GitHub on 2 Nov 2026
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libx11-dev libxcomposite-dev \
+            libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev \
+            libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev xvfb
+
+      - name: "Configure (macOS universal - Apple Silicon + Intel)"
+        if: runner.os == 'macOS'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Engine tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      # ---------------- macOS: Universal / Apple Silicon / Intel, each signed + zipped + .pkg ----------------
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        env:
+          MAC_VERSIONS: ${{ github.event.inputs.mac_versions || 'all' }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_DEV_ID_APP: ${{ secrets.MACOS_DEV_ID_APP }}
+          MAC_INSTALLER_IDENTITY: ${{ secrets.MACOS_DEV_ID_INSTALLER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          chmod +x tools/ci/mac-package.sh tools/ci/mac-sign.sh installer/mac/build-pkg.sh installer/mac/scripts/postinstall
+          [ "$MAC_SIGN" = "true" ] || echo "No Apple Developer certificate - ad-hoc signing (install instructions are included)"
+          tools/ci/mac-package.sh $MAC_VERSIONS
+          # the runner is Apple Silicon: test with a version that runs natively on it
+          for d in CompMan-macOS-Universal CompMan-macOS-AppleSilicon; do [ -d "$d" ] && { echo "TEST_DIR=$d" >> $GITHUB_ENV; break; }; done
+
+      - name: Validate Audio Unit (auval)
+        if: runner.os == 'macOS' && env.TEST_DIR != ''
+        continue-on-error: true
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$TEST_DIR/CompMan.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -a | grep -i compman || true
+          auval -v aumf Cmp1 Ocra
+
+      # ---------------- Windows / Linux packaging ----------------
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WIN_CERT_PFX: ${{ secrets.WIN_CERT_PFX }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          $art = "build/CompMan_artefacts/Release"
+          New-Item -ItemType Directory -Force -Path pkg | Out-Null
+          Copy-Item -Recurse "$art/VST3/CompMan.vst3" pkg/
+          Copy-Item "$art/Standalone/CompMan.exe" pkg/
+          Copy-Item README.md pkg/
+          Copy-Item docs/manual/CompMan-Manual.html pkg/
+          if ($env:WIN_SIGN -eq "true") {
+            $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+            [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX))
+            $targets = @("pkg\CompMan.exe") + (Get-ChildItem pkg\CompMan.vst3 -Recurse -Include *.vst3 -File | ForEach-Object FullName)
+            foreach ($t in $targets) {
+              & $signtool sign /f "$env:RUNNER_TEMP\cert.pfx" /p "$env:WIN_CERT_PASSWORD" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $t
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+            }
+          } else { Write-Host "No Windows certificate secrets - unsigned build (SmartScreen will warn)" }
+          Compress-Archive -Path pkg/* -DestinationPath CompMan-Windows.zip
+
+      - name: Windows installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'project\(CompMan VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist/Installers | Out-Null
+          & $iscc /Q "/DAppVersion=$version" "/DSourceDir=$PWD\pkg" "/DOutputDir=$PWD\dist\Installers" installer\windows\CompMan.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($env:WIN_SIGN -eq "true") {
+            $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+            $setup = (Get-ChildItem dist\Installers\*.exe | Select-Object -First 1).FullName
+            & $signtool sign /f "$env:RUNNER_TEMP\cert.pfx" /p "$env:WIN_CERT_PASSWORD" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setup
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          ART=build/CompMan_artefacts/Release
+          mkdir -p CompMan-Linux && cp -R "$ART/VST3/CompMan.vst3" "$ART/Standalone/CompMan" CompMan-Linux/
+          zip -r CompMan-Linux.zip CompMan-Linux
+
+      # ---------------- pluginval: the same stress test plugin companies use ----------------
+      - name: pluginval (macOS)
+        if: runner.os == 'macOS' && env.TEST_DIR != ''
+        continue-on-error: true
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --skip-gui-tests --validate-in-process --validate "$TEST_DIR/CompMan.vst3"
+
+      - name: pluginval (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pv
+          ./pv/pluginval.exe --strictness-level 5 --skip-gui-tests --validate-in-process --validate pkg/CompMan.vst3
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: pluginval (Linux)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+          unzip -q pluginval.zip
+          xvfb-run -a ./pluginval --strictness-level 5 --skip-gui-tests --validate-in-process --validate CompMan-Linux/CompMan.vst3
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: CompMan-${{ matrix.name }}
+          path: CompMan-${{ matrix.name }}*.zip
+          retention-days: 30
+
+      - name: Upload installer
+        if: runner.os != 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: CompMan-Installer-${{ matrix.name }}
+          path: dist/Installers/*
+          retention-days: 30
